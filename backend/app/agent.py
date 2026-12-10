@@ -1,5 +1,7 @@
 """Avatar replies: OpenAI Agents SDK, with an offline FAQ fallback."""
 
+import sentry_sdk
+
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
@@ -98,7 +100,11 @@ def build_runner(settings: Settings, faqs: list[dict], profile: str, style: str)
             return
         question = _last_visitor_line(transcript_text)
         passages, guidance = await retrieve_context(settings, profile, faqs, question)
-        instructions = build_instructions(settings.owner_name, passages, style, faqs, guidance)
+        with sentry_sdk.start_span(op="prompt", name="build_instructions") as span:
+            instructions = build_instructions(settings.owner_name, passages, style, faqs, guidance)
+            span.set_data("transcript_chars", len(transcript_text))
+            span.set_data("instructions_chars", len(instructions))
+            span.set_data("passages", len(passages))
         async for event in _run_live(transcript_text, settings, faqs, instructions):
             yield event
 
