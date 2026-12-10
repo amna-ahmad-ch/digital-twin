@@ -4,6 +4,7 @@ Passages are split from knowledge.md and the FAQ. A question is ranked with
 BM25 and OpenAI text-embedding-3-small, fused with reciprocal rank fusion,
 and the top few passages are returned. The full profile is not sent.
 """
+import sentry_sdk
 
 from __future__ import annotations
 
@@ -220,20 +221,29 @@ async def retrieve_context(
 ) -> tuple[list[dict], str]:
     """Return pinned notes plus the passages retrieved for this question."""
     global _index, _index_key
-    searchable, pinned, guidance = chunk_profile(profile)
-    chunks = searchable + chunk_faqs(faqs)
-    key = hashlib.sha256("\n".join(passage_text(chunk) for chunk in chunks).encode("utf-8")).hexdigest()
-    if _index is None or _index_key != key:
-        _index = await _build_index(settings, chunks)
-        _index_key = key
-    query_vector = None
-    try:
-        embedded = await _embed(settings.openai_api_key, [question])
-        query_vector = embedded[0]
-    except Exception:
-        log.exception("Question embedding failed; using keyword search only")
-    found = _index.search_with_vector(question, query_vector) if _index else []
-    return [*pinned, *found], guidance
+    with sentry_sdk.start_span(op="retrieval", name="retrieve_context") as span:
+        searchable, pinned, guidance = chunk_profile(profile)
+        chunks = searchable + chunk_faqs(faqs)
+        key = hashlib.sha256("\n".join(passage_text(chunk) for chunk in chunks).encode("utf-8")).hexdigest()
+        cold = _index is None or _index_key != key
+        if cold:
+            with sentry_sdk.start_span(op="retrieval.build_index", name="build index"):
+                _index = await _build_index(settings, chunks)
+            _index_key = key
+        query_vector = None
+        with sentry_sdk.start_span(op="retrieval.embed_query", name="embed question"):
+            try:
+                embedded = await _embed(settings.openai_api_key, [question])
+                query_vector = embedded[0]
+            except Exception:
+                log.exception("Question embedding failed; using keyword search only")
+        with sentry_sdk.start_span(op="retrieval.search", name="bm25 + cosine + rrf"):
+            found = _index.search_with_vector(question, query_vector) if _index else []
+        span.set_data("index_cold", cold)
+        span.set_data("chunks_indexed", len(chunks))
+        span.set_data("passages_returned", len(found))
+        span.set_data("keyword_only", query_vector is None)
+        return [*pinned, *found], guidance
 
 
 async def _build_index(settings: Settings, chunks: list[dict]) -> Index:
@@ -242,7 +252,9 @@ async def _build_index(settings: Settings, chunks: list[dict]) -> Index:
     missing = [chunk for chunk in chunks if _chunk_key(chunk) not in cached]
     if missing and settings.openai_api_key:
         try:
-            vectors = await _embed(settings.openai_api_key, [passage_text(chunk) for chunk in missing])
+            with sentry_sdk.start_span(op="retrieval.embed_passages", name="embed passages") as span:
+                span.set_data("missing", len(missing))
+                vectors = await _embed(settings.openai_api_key, [passage_text(chunk) for chunk in missing])
             for chunk, vector in zip(missing, vectors):
                 cached[_chunk_key(chunk)] = vector
             _save_cache(path, cached)

@@ -28,6 +28,11 @@ from app.knowledge import exact_faq, format_instant, load_faqs, load_text
 from app.moderation import REFUSAL, message_is_flagged
 from app.store import MemoryStore, Store, SupabaseStore
 
+import os
+
+import sentry_sdk
+import sentry_sdk.ai
+
 log = logging.getLogger("avatar")
 
 PUBLIC_FILES = {
@@ -55,12 +60,16 @@ def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload, default=str)}\n\n"
 
 
+
 def create_app(
     settings: Settings | None = None,
     store: Store | None = None,
     runner=None,
 ) -> FastAPI:
     settings = settings or load_settings()
+    _init_sentry(settings)                      # <-- new
+    if store is None:
+        store = _make_store(settings)
     if store is None:
         store = _make_store(settings)
     faqs = load_faqs(settings.knowledge_dir / "faq.jsonl")
@@ -78,8 +87,8 @@ def create_app(
     app.state.limiter = ChatLimiter()
 
     async def moderator(text: str) -> bool:
-        return await message_is_flagged(settings.openai_api_key, text)
-
+        with sentry_sdk.start_span(op="moderation", name="omni-moderation-latest"):
+            return await message_is_flagged(settings.openai_api_key, text)
     app.state.moderator = moderator
 
     def require_admin(request: Request) -> None:
@@ -126,6 +135,7 @@ def create_app(
         saved = faqs_by_number.get(number) if number is not None else exact_faq(content, faqs)
         calls_model = number is None and saved is None and bool(settings.openai_api_key)
         if calls_model and await app.state.moderator(content):
+            sentry_sdk.set_tag("path", "moderated")
             visitor = store.insert(
                 conversation_id=cid,
                 role="visitor",
@@ -160,6 +170,7 @@ def create_app(
                     ),
                 )
         if number is not None or saved is not None:
+            sentry_sdk.set_tag("path", "instant")
             faq = saved
             answer = (
                 format_instant(faq)
@@ -195,6 +206,8 @@ def create_app(
         )
 
         async def events() -> AsyncIterator[str]:
+            sentry_sdk.set_tag("path", "model")                  # <-- new
+            sentry_sdk.ai.set_conversation_id(cid)               # <-- new
             yield _sse({"type": "status", "state": "thinking"})
             final: dict | None = None
             try:
@@ -331,6 +344,16 @@ def _make_store(settings: Settings) -> Store:
     log.info("Using the in-memory conversation store")
     return MemoryStore()
 
+def _init_sentry(settings: Settings) -> None:
+    if not settings.sentry_dsn or sentry_sdk.is_initialized():
+        return
+    sentry_sdk.init(
+        dsn=settings.sentry_dsn,
+        traces_sample_rate=1.0,
+        environment=os.getenv("SENTRY_ENV", "production"),
+        release=os.getenv("K_REVISION"),   # Cloud Run sets this per revision
+        data_collection={"gen_ai": {"inputs": True, "outputs": True}},
+    )
 
 def _cid(value: str) -> str:
     try:
