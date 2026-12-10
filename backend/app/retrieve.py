@@ -4,7 +4,7 @@ Passages are split from knowledge.md and the FAQ. A question is ranked with
 BM25 and OpenAI text-embedding-3-small, fused with reciprocal rank fusion,
 and the top few passages are returned. The full profile is not sent.
 """
-import sentry_sdk
+
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ from pathlib import Path
 from rank_bm25 import BM25Okapi
 
 from app.config import Settings
+
+import sentry_sdk
 
 log = logging.getLogger("avatar")
 
