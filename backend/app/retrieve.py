@@ -16,10 +16,9 @@ import re
 from pathlib import Path
 
 from rank_bm25 import BM25Okapi
+import sentry_sdk
 
 from app.config import Settings
-
-import sentry_sdk
 
 log = logging.getLogger("avatar")
 

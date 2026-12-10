@@ -67,9 +67,7 @@ def create_app(
     runner=None,
 ) -> FastAPI:
     settings = settings or load_settings()
-    _init_sentry(settings)                      # <-- new
-    if store is None:
-        store = _make_store(settings)
+    _init_sentry(settings)
     if store is None:
         store = _make_store(settings)
     faqs = load_faqs(settings.knowledge_dir / "faq.jsonl")

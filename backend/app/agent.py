@@ -6,11 +6,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 
+import sentry_sdk
+
 from app.config import Settings
 from app.knowledge import best_faq, build_instructions, format_instant
 from app.retrieve import retrieve_context
-
-import sentry_sdk
 
 
 def transcript(rows: list[dict], owner_name: str) -> str:

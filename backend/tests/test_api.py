@@ -23,6 +23,7 @@ def settings(openai_api_key: str = "") -> Settings:
         session_secret="test-secret",
         cookie_secure=False,
         store_mode="memory",
+        sentry_dsn="",
     )
 
 

@@ -32,6 +32,7 @@ class Settings:
     session_secret: str
     cookie_secure: bool
     store_mode: str
+    sentry_dsn: str
 
     @property
     def knowledge_dir(self) -> Path:
@@ -78,4 +79,5 @@ def load_settings() -> Settings:
         session_secret=session_secret,
         cookie_secure=_flag(os.environ.get("COOKIE_SECURE")),
         store_mode=os.environ.get("AVATAR_STORE", "").strip().lower(),
+        sentry_dsn=os.environ.get("SENTRY_DSN", "").strip(),
     )
