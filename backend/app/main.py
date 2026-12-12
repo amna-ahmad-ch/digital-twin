@@ -85,7 +85,10 @@ def create_app(
     app.state.limiter = ChatLimiter()
 
     async def moderator(text: str) -> bool:
-        with sentry_sdk.start_span(op="moderation", name="omni-moderation-latest"):
+        with sentry_sdk.start_span(
+            name="omni-moderation-latest",
+            attributes={"sentry.op": "moderation"},
+        ) as span:
             return await message_is_flagged(settings.openai_api_key, text)
     app.state.moderator = moderator
 
@@ -205,7 +208,7 @@ def create_app(
 
         async def events() -> AsyncIterator[str]:
             sentry_sdk.set_tag("path", "model")                  # <-- new
-            sentry_sdk.ai.set_conversation_id(cid)               # <-- new
+            sentry_sdk.get_isolation_scope().set_conversation_id(cid)   # <-- new
             yield _sse({"type": "status", "state": "thinking"})
             final: dict | None = None
             try:

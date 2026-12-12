@@ -102,11 +102,11 @@ def build_runner(settings: Settings, faqs: list[dict], profile: str, style: str)
             return
         question = _last_visitor_line(transcript_text)
         passages, guidance = await retrieve_context(settings, profile, faqs, question)
-        with sentry_sdk.start_span(op="prompt", name="build_instructions") as span:
+        with sentry_sdk.start_span(name="build_instructions", attributes={"sentry.op": "prompt"},) as span:            
             instructions = build_instructions(settings.owner_name, passages, style, faqs, guidance)
-            span.set_data("transcript_chars", len(transcript_text))
-            span.set_data("instructions_chars", len(instructions))
-            span.set_data("passages", len(passages))
+            span.set_attribute("transcript_chars", len(transcript_text))
+            span.set_attribute("instructions_chars", len(instructions))
+            span.set_attribute("passages", len(passages))
         async for event in _run_live(transcript_text, settings, faqs, instructions):
             yield event
 
