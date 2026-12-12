@@ -1,8 +1,8 @@
-
 """Avatar web app: visitor chat, admin inbox, and the static UI."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -187,56 +187,9 @@ def create_app(
             and bool(settings.openai_api_key)
         )
 
-        if calls_model and await app.state.moderator(content):
-            sentry_sdk.set_tag("path", "moderated")
-
-            visitor = store.insert(
-                conversation_id=cid,
-                role="visitor",
-                content=content.strip(),
-                conversation_name=name,
-            )
-
-            avatar = store.insert(
-                conversation_id=cid,
-                role="avatar",
-                content=REFUSAL,
-                conversation_name=name,
-                needs_attention=True,
-                tool_calls=[
-                    {"name": "moderation", "detail": "flagged"}
-                ],
-            )
-
-            async def refused_events() -> AsyncIterator[str]:
-                yield _sse({
-                    "type": "delta",
-                    "text": REFUSAL,
-                })
-
-                yield _sse({
-                    "type": "done",
-                    "visitor": visitor,
-                    "message": avatar,
-                })
-
-            return _stream(refused_events())
-
-        if calls_model:
-            ip = visitor_ip(
-                request.headers.get("x-forwarded-for"),
-                request.client.host if request.client else None,
-            )
-
-            if not app.state.limiter.allow_model_call(ip):
-                raise HTTPException(
-                    status_code=429,
-                    detail=(
-                        f"You've reached today's limit of {DAILY_MODEL_CALLS} questions. "
-                        "Please try again in 24 hours. Saved answers such as Q1 still work."
-                    ),
-                )
-
+        # ------------------------------------------------------------------
+        # Instant path: saved FAQ answers, no model, no embeddings, no cap.
+        # ------------------------------------------------------------------
         if number is not None or saved is not None:
             sentry_sdk.set_tag("path", "instant")
 
@@ -281,21 +234,109 @@ def create_app(
 
             return _stream(instant_events())
 
-        visitor = store.insert(
-            conversation_id=cid,
-            role="visitor",
-            content=content,
-            conversation_name=name,
+        # ------------------------------------------------------------------
+        # Model path. Revision 1: moderation, the visitor insert, the
+        # transcript read and retrieval all start together instead of one
+        # after another. The Supabase client is synchronous, so its calls
+        # run in worker threads.
+        # ------------------------------------------------------------------
+        retrieval: asyncio.Task | None = None
+
+        if calls_model:
+            ip = visitor_ip(
+                request.headers.get("x-forwarded-for"),
+                request.client.host if request.client else None,
+            )
+
+            if not app.state.limiter.allow_model_call(ip):
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        f"You've reached today's limit of {DAILY_MODEL_CALLS} questions. "
+                        "Please try again in 24 hours. Saved answers such as Q1 still work."
+                    ),
+                )
+
+            # Set before the tasks below start, so their spans carry the conversation ID.
+            sentry_sdk.ai.set_conversation_id(cid)  # pyright: ignore[reportPrivateImportUsage]
+
+            prefetch = getattr(runner, "prefetch", None)
+
+            if prefetch is not None:
+                retrieval = asyncio.create_task(prefetch(content))
+
+            try:
+                flagged, visitor, history = await asyncio.gather(
+                    app.state.moderator(content),
+                    asyncio.to_thread(
+                        store.insert,
+                        conversation_id=cid,
+                        role="visitor",
+                        content=content.strip(),
+                        conversation_name=name,
+                    ),
+                    asyncio.to_thread(store.list_messages, cid),
+                )
+            except Exception:
+                if retrieval is not None:
+                    retrieval.cancel()
+                raise
+
+            if flagged:
+                if retrieval is not None:
+                    retrieval.cancel()
+
+                sentry_sdk.set_tag("path", "moderated")
+
+                avatar = await asyncio.to_thread(
+                    store.insert,
+                    conversation_id=cid,
+                    role="avatar",
+                    content=REFUSAL,
+                    conversation_name=name,
+                    needs_attention=True,
+                    tool_calls=[
+                        {"name": "moderation", "detail": "flagged"}
+                    ],
+                )
+
+                async def refused_events() -> AsyncIterator[str]:
+                    yield _sse({
+                        "type": "delta",
+                        "text": REFUSAL,
+                    })
+
+                    yield _sse({
+                        "type": "done",
+                        "visitor": visitor,
+                        "message": avatar,
+                    })
+
+                return _stream(refused_events())
+        else:
+            # No OpenAI key: the offline FAQ path, same behaviour as before.
+            visitor = await asyncio.to_thread(
+                store.insert,
+                conversation_id=cid,
+                role="visitor",
+                content=content.strip(),
+                conversation_name=name,
+            )
+            history = await asyncio.to_thread(store.list_messages, cid)
+
+        # The read ran alongside the insert, so it may or may not include the
+        # new visitor row. Build the transcript so it appears exactly once.
+        rows = sorted(
+            [row for row in history if row["id"] != visitor["id"]] + [visitor],
+            key=lambda row: row["id"],
         )
 
         async def events() -> AsyncIterator[str]:
 
             sentry_sdk.set_tag("path", "model")
 
-            # Set the Sentry conversation ID before the agent starts.
+            # Set again inside the stream, in case it runs in a different context.
             sentry_sdk.ai.set_conversation_id(cid)  # pyright: ignore[reportPrivateImportUsage]
-
-            log.info("Sentry conversation ID set for request")
 
             yield _sse({
                 "type": "status",
@@ -305,12 +346,15 @@ def create_app(
             final: dict | None = None
 
             try:
-                prompt = transcript(
-                    store.list_messages(cid),
-                    settings.owner_name,
+                prompt = transcript(rows, settings.owner_name)
+
+                kwargs = (
+                    {"context": await retrieval}
+                    if retrieval is not None
+                    else {}
                 )
 
-                async for event in runner(prompt):
+                async for event in runner(prompt, **kwargs):
                     if event.get("type") == "result":
                         final = event
                     else:
@@ -338,7 +382,8 @@ def create_app(
                     "needs_attention": True,
                 }
 
-            avatar = store.insert(
+            avatar = await asyncio.to_thread(
+                store.insert,
                 conversation_id=cid,
                 role="avatar",
                 content=final["text"],

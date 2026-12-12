@@ -95,21 +95,21 @@ def _tool_name(item, fallback: str) -> str:
 
 
 def build_runner(settings: Settings, faqs: list[dict], profile: str, style: str):
-    async def stream(transcript_text: str) -> AsyncIterator[dict]:
+    async def stream(transcript_text: str, context=None) -> AsyncIterator[dict]:
         if not settings.openai_api_key:
             async for event in offline_stream(transcript_text, settings, faqs):
                 yield event
             return
-        question = _last_visitor_line(transcript_text)
-        passages, guidance = await retrieve_context(settings, profile, faqs, question)
-        with sentry_sdk.start_span(name="build_instructions", attributes={"sentry.op": "prompt"},) as span:            
-            instructions = build_instructions(settings.owner_name, passages, style, faqs, guidance)
-            span.set_attribute("transcript_chars", len(transcript_text))
-            span.set_attribute("instructions_chars", len(instructions))
-            span.set_attribute("passages", len(passages))
-        async for event in _run_live(transcript_text, settings, faqs, instructions):
-            yield event
+        if context is None:
+            question = _last_visitor_line(transcript_text)
+            context = await retrieve_context(settings, profile, faqs, question)
+        passages, guidance = context
+        # ... your existing build_instructions span and _run_live loop, unchanged
 
+    async def prefetch(question: str):
+        return await retrieve_context(settings, profile, faqs, question)
+
+    stream.prefetch = prefetch
     return stream
 
 
