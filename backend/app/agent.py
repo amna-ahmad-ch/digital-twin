@@ -1,7 +1,5 @@
 """Avatar replies: OpenAI Agents SDK, with an offline FAQ fallback."""
 
-
-
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
@@ -94,23 +92,57 @@ def _tool_name(item, fallback: str) -> str:
     return fallback
 
 
-def build_runner(settings: Settings, faqs: list[dict], profile: str, style: str):
-    async def stream(transcript_text: str, context=None) -> AsyncIterator[dict]:
-        if not settings.openai_api_key:
-            async for event in offline_stream(transcript_text, settings, faqs):
+def _set_attributes(span, **values) -> None:
+    """Attach attributes to a span. Tracing must never break a reply."""
+    try:
+        for key, value in values.items():
+            span.set_attribute(key, value)
+    except Exception:
+        pass
+
+
+class TwinRunner:
+    """Callable runner. Retrieval can be started early with prefetch()."""
+
+    def __init__(self, settings: Settings, faqs: list[dict], profile: str, style: str) -> None:
+        self.settings = settings
+        self.faqs = faqs
+        self.profile = profile
+        self.style = style
+
+    async def prefetch(self, question: str):
+        return await retrieve_context(self.settings, self.profile, self.faqs, question)
+
+    async def __call__(self, transcript_text: str, context=None) -> AsyncIterator[dict]:
+        if not self.settings.openai_api_key:
+            async for event in offline_stream(transcript_text, self.settings, self.faqs):
                 yield event
             return
+
         if context is None:
-            question = _last_visitor_line(transcript_text)
-            context = await retrieve_context(settings, profile, faqs, question)
+            context = await self.prefetch(_last_visitor_line(transcript_text))
         passages, guidance = context
-        # ... your existing build_instructions span and _run_live loop, unchanged
 
-    async def prefetch(question: str):
-        return await retrieve_context(settings, profile, faqs, question)
+        with sentry_sdk.start_span(
+            name="build_instructions",
+            attributes={"sentry.op": "prompt"},
+        ) as span:
+            instructions = build_instructions(
+                self.settings.owner_name, passages, self.style, self.faqs, guidance
+            )
+            _set_attributes(
+                span,
+                transcript_chars=len(transcript_text),
+                instructions_chars=len(instructions),
+                passages=len(passages),
+            )
 
-    stream.prefetch = prefetch
-    return stream
+        async for event in _run_live(transcript_text, self.settings, self.faqs, instructions):
+            yield event
+
+
+def build_runner(settings: Settings, faqs: list[dict], profile: str, style: str) -> TwinRunner:
+    return TwinRunner(settings, faqs, profile, style)
 
 
 async def _run_live(

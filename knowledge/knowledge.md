@@ -335,7 +335,6 @@ Relevant technologies and services have included:
 - Billit and Moneybird.
 - Google Apps Script.
 - n8n.
-- PHP and Hostinger.
 - Wix Velo and Wix Studio APIs.
 
 ## Technical Skills
@@ -345,7 +344,6 @@ Relevant technologies and services have included:
 - TypeScript.
 - Python.
 - SQL.
-- PHP.
 
 ### Backend and APIs
 - Node.js fundamentals.
